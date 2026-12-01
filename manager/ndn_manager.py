@@ -320,6 +320,7 @@ def resolve_resource_requirements(request):
 
 DEFAULT_WEIGHT_PREFERENCE = float(os.getenv('SCORE_WEIGHT_PREFERENCE', '1.0'))
 DEFAULT_WEIGHT_BALANCE = float(os.getenv('SCORE_WEIGHT_BALANCE', '1.0'))
+SCORE_MODE = os.getenv('SCORE_MODE', 'preference').lower()
 
 # 参考文献に基づき、CPU等のリソースは75〜80%を超えると処理能力の低下がみられるため、
 # 80%を安全上限(実効最大容量)として空き容量・割合を評価する
@@ -346,7 +347,7 @@ PREFERENCE_DEMAND = {
 }
 
 
-def select_node(resources, preference, demand=None, weight_preference=DEFAULT_WEIGHT_PREFERENCE, weight_balance=DEFAULT_WEIGHT_BALANCE):
+def select_node(resources, preference, demand=None, weight_preference=DEFAULT_WEIGHT_PREFERENCE, weight_balance=DEFAULT_WEIGHT_BALANCE, score_mode=None):
     weights = {'high': 3, 'medium': 2, 'low': 1}
     cpu_weight = weights[preference['cpu']]
     memory_weight = weights[preference['memory']]
@@ -457,11 +458,17 @@ def select_node(resources, preference, demand=None, weight_preference=DEFAULT_WE
             return 0.0
         return (weight_preference * score(node) + weight_balance * balance_score(node)) / total_weight
 
-    # ノード選択は従来通り preference_score (score関数) で決定
-    selected = max(resources, key=score, default=None)
+    # ノード選択: score_mode ('preference' / 'balance' / 'combined') に応じて評価関数を切り替え
+    mode = (score_mode or SCORE_MODE).lower()
+    key_fn = {
+        'preference': score,
+        'balance': balance_score,
+        'combined': combined_score,
+    }.get(mode, score)
+    selected = max(resources, key=key_fn, default=None)
     if selected is not None:
-        LOG.info('Selected node: %s (preference_score: %.2f, balance_score: %.2f, combined_score: %.2f, preference: %s, demand: %s)',
-                 selected['node_name'], score(selected), balance_score(selected),
+        LOG.info('Selected node [%s]: %s (preference_score: %.2f, balance_score: %.2f, combined_score: %.2f, preference: %s, demand: %s)',
+                 mode, selected['node_name'], score(selected), balance_score(selected),
                  combined_score(selected), preference, demand)
     return selected
 
