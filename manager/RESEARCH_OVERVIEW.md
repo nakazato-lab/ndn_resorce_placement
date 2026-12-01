@@ -184,10 +184,14 @@ Spy（`spy/spy_agent.py`）は、ホストの `/proc`（`psutil.PROCFS_PATH = '/
 
 ### 3.2. Managerにおけるスコアリングアルゴリズム
 
-#### 1. リソース優先度・実効空き割合重視スコア（`score` / preference_score）
-関数の `preference`（high: 3, medium: 2, low: 1）を重みとし、80%安全上限モデルに基づく各ノードの**実効空き割合（`free_ratio`、0〜100点換算）**を加重平均：
-$$\text{score} = \frac{W_{\text{cpu}} \cdot (\text{cpu\_free\_ratio} \times 100) + W_{\text{mem}} \cdot (\text{mem\_free\_ratio} \times 100) + W_{\text{bw}} \cdot (\text{bw\_free\_ratio} \times 100)}{W_{\text{cpu}} + W_{\text{mem}} + W_{\text{bw}}}$$
-- **80%上限の適用**: 使用率 80% 以上のノードは実効空き割合が 0.0（0点）となり、過負荷ノードへの配置が自動的に抑制されます。
+#### 1. リソース優先度・配置後実効残余割合重視スコア（`score` / preference_score）
+Kubernetes の `NodeResourcesFit`（`LeastAllocated`）の思想と 80% 安全上限モデルに基づき、現在の使用量に新規関数の要求リソース量（$\Delta$）を加算した **配置後の予測使用率割合（$f_r$）** から実効残余割合（0〜100点）を算出し、関数の `preference`（high: 3, medium: 2, low: 1）の重みで加重平均します：
+1. **80%安全上限キャパシティ制約チェック**:
+   配置後にいずれかのリソースの使用率が 80% を超過する場合（実効空き容量 $\text{effective\_free} < \text{req}$）、配置不可としてスコアは **`0.0` 点**。
+2. **配置後予測残余スコアの加重平均**:
+   $$\text{after\_free}_r = \max\left(0,\ \frac{0.8 - f_r}{0.8} \times 100\right) \quad (r \in \{\text{cpu}, \text{mem}, \text{bw}\})$$
+   $$\text{score} = \frac{W_{\text{cpu}} \cdot \text{after\_free}_{\text{cpu}} + W_{\text{mem}} \cdot \text{after\_free}_{\text{mem}} + W_{\text{bw}} \cdot \text{after\_free}_{\text{bw}}}{W_{\text{cpu}} + W_{\text{mem}} + W_{\text{bw}}}$$
+- **効果**: 従来の「配置前の空き割合のみ」の評価と異なり、小型ノードに大きな関数を置いた際の負荷急増・80%超過を事前に検知して防止できます。
 
 #### 2. リソース均等化スコア（`balance_score` / BalancedResourceAllocation）
 Kubernetesの `NodeResourcesBalancedAllocation` の思想に完全準拠し、ノードの**絶対的な空きリソース量（`free_cores`, `free_bytes`, `free_bps`）**と**総キャパシティ**、新規関数の**絶対要求リソース量（$\Delta$）**を用いて計算します。

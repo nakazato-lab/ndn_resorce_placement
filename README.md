@@ -94,12 +94,23 @@ Manager は関数の登録要求（`/Manager/register`）を受け取ると、�
 評価および最適な配置アルゴリズム模索のため、以下の3つの計算手法が実装されています。
 （※現在の配置ノード決定は、従来通り **手法1（`score`）** を用いて行われ、ログにすべてのスコアが出力されます）
 
-#### 手法1: リソース優先度・実効空き割合重視スコア（`score` / preference_score）
-CPU・メモリ・帯域の優先度を重み（`high`: 3、`medium`: 2、`low`: 1、省略時は`medium`）に変換し、80%安全上限モデルに基づく各ノードの**実効空き割合（`free_ratio`、0〜100点換算）**を加重平均する。`/Manager/register` の `preference` には `bandwidth` も指定できる。
-使用率 80% 以上のノードは実質空き容量なし（0点）となります。
+#### 手法1: リソース優先度・配置後実効残余割合重視スコア（`score` / preference_score）
+Kubernetes の `NodeResourcesFit`（`LeastAllocated`）の思想と 80% 安全上限モデルに基づき、現在の使用量に新規関数の要求リソース量（$\Delta$）を加算した **配置後の予測使用率割合（$f_r$）** から実効残余割合（0〜100点）を算出し、CPU・メモリ・帯域の優先度重み（`high`: 3、`medium`: 2、`low`: 1）で加重平均する。
+配置後にいずれかのリソースが 80% 安全上限を超える場合（実効空き容量不足）は配置不可（`0` 点）となります。
 
 ```text
-score = (cpu_free_ratio × 100 × cpu_weight + mem_free_ratio × 100 × memory_weight + bw_free_ratio × 100 × bandwidth_weight) / (cpu_weight + memory_weight + bandwidth_weight)
+# 80%安全上限チェック (配置後超過する場合は 0 点):
+if eff_free_cores < req_cores or eff_free_mem < req_mem or eff_free_bw < req_bw:
+    return 0
+
+# 配置後の予測使用率割合 (0.0〜1.0)
+f_cpu = (total_cores - free_cores + req_cores) / total_cores
+f_mem = (total_mem - free_mem + req_mem) / total_mem
+f_bw  = (capacity_bps - free_bw + req_bw) / capacity_bps
+
+# 配置後の実効残余割合 (80%上限を基準とした 0〜100点)
+after_free_r = max(0, (0.8 - f_r) / 0.8 × 100)
+score = (after_free_cpu × cpu_weight + after_free_mem × memory_weight + after_free_bw × bandwidth_weight) / (cpu_weight + memory_weight + bandwidth_weight)
 ```
 
 #### 手法2: リソース均等化スコア（`balance_score` / BalancedResourceAllocation）

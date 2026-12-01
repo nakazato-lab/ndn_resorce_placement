@@ -353,48 +353,8 @@ def select_node(resources, preference, demand=None, weight_preference=DEFAULT_WE
     memory_weight = weights[preference['memory']]
     bandwidth_weight = weights[preference['bandwidth']]
 
-    # 1. リソース優先度(preference)と実効空き割合に基づくスコア (preference_score)
-    #    参考文献に基づく「CPU等は75〜80%を超えると処理能力の低下がみられる」という知見を踏まえ、
-    #    80%を安全上限(実効最大容量)として空き割合(0〜100点)を加重平均する。
-    #    使用率80%以上は実質的な空きゼロ(0点)とする。
-    def score(node):
-        def extract_effective_free_score(key_free, key_ratio, key_usage, fallback_score_key, key_obj, obj_total, obj_used):
-            # Spy側で80%安全上限モデル (80 - usage)/80 として算出された free_ratio があれば直接利用
-            if key_free in node:
-                val = float(node[key_free])
-                return max(0.0, val * 100.0 if val <= 1.0 else val)
-            if key_ratio in node:
-                val = float(node[key_ratio])
-                return max(0.0, val * 100.0 if val <= 1.0 else val)
-            # 使用率(%)または使用率割合から 80% 安全上限モデルで算出
-            if key_usage in node:
-                val = float(node[key_usage])
-                usage_pct = val * 100.0 if val <= 1.0 else val
-                return max(0.0, (SAFE_CAPACITY_LIMIT - usage_pct) / SAFE_CAPACITY_LIMIT * 100.0)
-            # 絶対値オブジェクトから実測使用率を計算して 80% 上限で算出
-            obj = node.get(key_obj, {})
-            if obj_total in obj and obj_used in obj:
-                total_val = float(obj[obj_total])
-                used_val = float(obj[obj_used])
-                if total_val > 0:
-                    usage_pct = (used_val / total_val) * 100.0
-                    return max(0.0, (SAFE_CAPACITY_LIMIT - usage_pct) / SAFE_CAPACITY_LIMIT * 100.0)
-            if fallback_score_key in node:
-                return float(node[fallback_score_key])
-            return 0.0
-
-        cpu_free = extract_effective_free_score('cpu_free_ratio', 'cpu_ratio', 'cpu_usage_ratio', 'cpu_score', 'cpu', 'total_cores', 'used_cores')
-        mem_free = extract_effective_free_score('mem_free_ratio', 'mem_ratio', 'mem_usage_ratio', 'mem_score', 'memory', 'total_bytes', 'used_bytes')
-        bw_free = extract_effective_free_score('bandwidth_free_ratio', 'bandwidth_ratio', 'bandwidth_usage_ratio', 'bandwidth_score', 'bandwidth', 'capacity_bps', 'used_bps')
-
-        return (cpu_weight * cpu_free + memory_weight * mem_free + bandwidth_weight * bw_free) / (cpu_weight + memory_weight + bandwidth_weight)
-
-    # 2. BalancedResourceAllocationに基づく均等化スコア:
-    #    各ノードの絶対的な空きコア数・空きメモリ量・空き帯域量を取得し、
-    #    新規関数の要求リソース量(Preferenceによる絶対値)を配置した後の
-    #    各リソースの使用率割合(fraction)が最も均等になるノードに高いスコアを与える。
-    #    なお、配置後の使用率が80%安全上限を超える場合は性能劣化領域に入るため0点とする。
-    def balance_score(node):
+    def _extract_metrics_and_check_capacity(node):
+        """ノードの総量・空き量・配置後予測使用率を算出し、80%安全上限チェックを行う"""
         cpu_obj = node.get('cpu', {})
         mem_obj = node.get('memory', {})
         bw_obj = node.get('bandwidth', {})
@@ -432,20 +392,44 @@ def select_node(resources, preference, demand=None, weight_preference=DEFAULT_WE
             req_bw = PREFERENCE_DEMAND['bandwidth'][preference['bandwidth']]
 
         # 80%安全上限での実効空き容量チェック:
-        # 配置によって使用率が80%を超える場合 (実効空き量 < 要求量)、性能低下を招くため配置不可 (スコア 0)
+        # 配置によって使用率が80%を超える場合 (実効空き量 < 要求量)、性能低下を招くため配置不可 (is_safe=False)
         limit_ratio = SAFE_CAPACITY_LIMIT / 100.0
         eff_free_cores = max(0.0, total_cores * limit_ratio - (total_cores - free_cores))
         eff_free_mem = max(0.0, total_mem * limit_ratio - (total_mem - free_mem))
         eff_free_bw = max(0.0, total_bw * limit_ratio - (total_bw - free_bw))
 
-        if eff_free_cores < req_cores or eff_free_mem < req_mem or eff_free_bw < req_bw:
-            return 0.0
+        is_safe = not (eff_free_cores < req_cores or eff_free_mem < req_mem or eff_free_bw < req_bw)
 
         # 配置後の各リソース予測使用率割合 (0.0〜1.0)
         f_cpu = min(1.0, max(0.0, (total_cores - free_cores + req_cores) / total_cores))
         f_mem = min(1.0, max(0.0, (total_mem - free_mem + req_mem) / total_mem))
         f_bw = min(1.0, max(0.0, (total_bw - free_bw + req_bw) / total_bw))
 
+        return is_safe, f_cpu, f_mem, f_bw
+
+    # 1. リソース優先度(preference)と配置後の予測実効残余割合に基づくスコア (preference_score)
+    #    Kubernetes の NodeResourcesFit (LeastAllocated) と同様、現在の使用量に新規関数の要求量を
+    #    加算した「配置後の予測使用率」を用い、80%安全上限に対する実効残余割合(0〜100点)を加重平均する。
+    #    配置後にいずれかのリソースが80%安全上限を超える場合は配置不可(0点)とする。
+    def score(node):
+        is_safe, f_cpu, f_mem, f_bw = _extract_metrics_and_check_capacity(node)
+        if not is_safe:
+            return 0.0
+        limit_ratio = SAFE_CAPACITY_LIMIT / 100.0
+        cpu_after_free = max(0.0, (limit_ratio - f_cpu) / limit_ratio * 100.0)
+        mem_after_free = max(0.0, (limit_ratio - f_mem) / limit_ratio * 100.0)
+        bw_after_free = max(0.0, (limit_ratio - f_bw) / limit_ratio * 100.0)
+        return (cpu_weight * cpu_after_free + memory_weight * mem_after_free + bandwidth_weight * bw_after_free) / (cpu_weight + memory_weight + bandwidth_weight)
+
+    # 2. BalancedResourceAllocationに基づく均等化スコア:
+    #    各ノードの絶対的な空きコア数・空きメモリ量・空き帯域量を取得し、
+    #    新規関数の要求リソース量(Preferenceまたはdemandによる絶対値)を配置した後の
+    #    各リソースの使用率割合(fraction)が最も均等になるノードに高いスコアを与える。
+    #    なお、配置後の使用率が80%安全上限を超える場合は性能劣化領域に入るため0点とする。
+    def balance_score(node):
+        is_safe, f_cpu, f_mem, f_bw = _extract_metrics_and_check_capacity(node)
+        if not is_safe:
+            return 0.0
         # 3リソース(CPU, メモリ, 帯域)のペア間差の平均 (差が小さいほど均等)
         diff = (abs(f_cpu - f_mem) + abs(f_mem - f_bw) + abs(f_bw - f_cpu)) / 3.0
         # 差が小さいほど高得点 (最大100点)
