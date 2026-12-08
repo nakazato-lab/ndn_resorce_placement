@@ -320,6 +320,7 @@ def resolve_resource_requirements(request):
 
 DEFAULT_WEIGHT_PREFERENCE = float(os.getenv('SCORE_WEIGHT_PREFERENCE', '1.0'))
 DEFAULT_WEIGHT_BALANCE = float(os.getenv('SCORE_WEIGHT_BALANCE', '1.0'))
+DEFAULT_PENALTY_ALPHA = float(os.getenv('PENALTY_ALPHA', '0.5'))
 SCORE_MODE = os.getenv('SCORE_MODE', 'preference').lower()
 
 # 参考文献に基づき、CPU等のリソースは75〜80%を超えると処理能力の低下がみられるため、
@@ -347,7 +348,7 @@ PREFERENCE_DEMAND = {
 }
 
 
-def select_node(resources, preference, demand=None, weight_preference=DEFAULT_WEIGHT_PREFERENCE, weight_balance=DEFAULT_WEIGHT_BALANCE, score_mode=None):
+def select_node(resources, preference, demand=None, weight_preference=DEFAULT_WEIGHT_PREFERENCE, weight_balance=DEFAULT_WEIGHT_BALANCE, score_mode=None, penalty_alpha=DEFAULT_PENALTY_ALPHA):
     weights = {'high': 3, 'medium': 2, 'low': 1}
     cpu_weight = weights[preference['cpu']]
     memory_weight = weights[preference['memory']]
@@ -442,18 +443,60 @@ def select_node(resources, preference, demand=None, weight_preference=DEFAULT_WE
             return 0.0
         return (weight_preference * score(node) + weight_balance * balance_score(node)) / total_weight
 
-    # ノード選択: score_mode ('preference' / 'balance' / 'combined') に応じて評価関数を切り替え
+    # 4. 均衡ペナルティ乗算スコア (Penalty-Weighted Preference):
+    #    配置後残余割合の加重平均 (preference_score) を主スコアとし、
+    #    配置後のリソース偏差 diff に応じたペナルティ係数 (1 - alpha * diff) を乗算する。
+    #    ペナルティ率 alpha (0.0〜1.0) は引数 penalty_alpha または環境変数 PENALTY_ALPHA で変更可能。
+    def penalty_score(node):
+        is_safe, f_cpu, f_mem, f_bw = _extract_metrics_and_check_capacity(node)
+        if not is_safe:
+            return 0.0
+        limit_ratio = SAFE_CAPACITY_LIMIT / 100.0
+        cpu_after_free = max(0.0, (limit_ratio - f_cpu) / limit_ratio * 100.0)
+        mem_after_free = max(0.0, (limit_ratio - f_mem) / limit_ratio * 100.0)
+        bw_after_free = max(0.0, (limit_ratio - f_bw) / limit_ratio * 100.0)
+        pref = (cpu_weight * cpu_after_free + memory_weight * mem_after_free + bandwidth_weight * bw_after_free) / (cpu_weight + memory_weight + bandwidth_weight)
+        diff = (abs(f_cpu - f_mem) + abs(f_mem - f_bw) + abs(f_bw - f_cpu)) / 3.0
+        alpha = max(0.0, min(1.0, float(penalty_alpha)))
+        return max(0.0, pref * (1.0 - alpha * diff))
+
+    # 5. 加重幾何平均スコア (Weighted Geometric Mean / Proportional Fairness):
+    #    CPU・メモリ・帯域の非代替性(AND条件)に基づき、算術平均ではなく加重幾何平均で評価する。
+    #    いずれかのリソース残余が 0 に近づくとスコア全体が大きく低下し、立ち枯れを自然に回避する。
+    def geometric_score(node):
+        is_safe, f_cpu, f_mem, f_bw = _extract_metrics_and_check_capacity(node)
+        if not is_safe:
+            return 0.0
+        limit_ratio = SAFE_CAPACITY_LIMIT / 100.0
+        cpu_after_free = max(0.0, (limit_ratio - f_cpu) / limit_ratio * 100.0)
+        mem_after_free = max(0.0, (limit_ratio - f_mem) / limit_ratio * 100.0)
+        bw_after_free = max(0.0, (limit_ratio - f_bw) / limit_ratio * 100.0)
+        total_w = cpu_weight + memory_weight + bandwidth_weight
+        if total_w <= 0:
+            return 0.0
+        return (
+            (cpu_after_free ** (cpu_weight / total_w))
+            * (mem_after_free ** (memory_weight / total_w))
+            * (bw_after_free ** (bandwidth_weight / total_w))
+        )
+
+    # ノード選択: score_mode ('preference' / 'balance' / 'combined' / 'penalty' / 'geometric') に応じて切り替え
     mode = (score_mode or SCORE_MODE).lower()
     key_fn = {
         'preference': score,
         'balance': balance_score,
         'combined': combined_score,
+        'penalty': penalty_score,
+        'geometric': geometric_score,
     }.get(mode, score)
     selected = max(resources, key=key_fn, default=None)
     if selected is not None:
-        LOG.info('Selected node [%s]: %s (preference_score: %.2f, balance_score: %.2f, combined_score: %.2f, preference: %s, demand: %s)',
-                 mode, selected['node_name'], score(selected), balance_score(selected),
-                 combined_score(selected), preference, demand)
+        LOG.info(
+            'Selected node [%s]: %s (pref: %.2f, bal: %.2f, comb: %.2f, pen(a=%.2f): %.2f, geom: %.2f, preference: %s, demand: %s)',
+            mode, selected['node_name'], score(selected), balance_score(selected),
+            combined_score(selected), float(penalty_alpha), penalty_score(selected),
+            geometric_score(selected), preference, demand,
+        )
     return selected
 
 

@@ -91,8 +91,7 @@ effective_free_ratio = max(0.0, (80.0 - usage_percent) / 80.0)
 ### Manager
 
 Manager は関数の登録要求（`/Manager/register`）を受け取ると、各ノードの Spy から収集したメトリクスを基にノードの評価を行います。
-評価および最適な配置アルゴリズム模索のため、以下の3つの計算手法が実装されています。
-（※現在の配置ノード決定は、従来通り **手法1（`score`）** を用いて行われ、ログにすべてのスコアが出力されます）
+評価および最適な配置アルゴリズム模索のため、以下の5つの計算手法が実装されており、環境変数 `SCORE_MODE`（デフォルト: `preference`）で配置決定に用いる手法を切り替えられます（ログには全手法のスコアが出力されます）。
 
 #### 手法1: リソース優先度・配置後実効残余割合重視スコア（`score` / preference_score）
 Kubernetes の `NodeResourcesFit`（`LeastAllocated`）の思想と 80% 安全上限モデルに基づき、現在の使用量に新規関数の要求リソース量（$\Delta$）を加算した **配置後の予測使用率割合（$f_r$）** から実効残余割合（0〜100点）を算出し、CPU・メモリ・帯域の優先度重み（`high`: 3、`medium`: 2、`low`: 1）で加重平均する。
@@ -142,6 +141,33 @@ balance_score = max(0, 100 - diff × 100)
 ```text
 combined_score = (weight_preference × score + weight_balance × balance_score) / (weight_preference + weight_balance)
 ```
+
+#### 手法4: 均衡ペナルティ乗算スコア（`penalty_score`）
+配置後残余割合の加重平均（`score`）を主スコアとし、配置後のノード内リソース偏差 `diff`（0.0〜1.0）に応じたペナルティ係数を乗算する単一統合モデル。ペナルティ率 `alpha`（0.0〜1.0）は環境変数 `PENALTY_ALPHA`（デフォルト: `0.5`）または関数引数 `penalty_alpha` で変更可能。
+
+```text
+penalty_score = max(0, score × (1.0 - alpha × diff))
+```
+
+#### 手法5: 加重幾何平均スコア（`geometric_score`）
+CPU・メモリ・帯域の非代替性（AND条件・比例公平性モデル）に基づき、配置後の実効残余割合（`after_free_r`）を算術平均ではなく**加重幾何平均**で統合する単一スコア。いずれか1つのリソース残余が 0 に近づくとスコア全体が急激に低下するため、追加パラメータなしで特定リソースの立ち枯れを自然に回避できる。
+
+```text
+total_w = cpu_weight + memory_weight + bandwidth_weight
+geometric_score = (after_free_cpu ^ (cpu_weight / total_w))
+                × (after_free_mem ^ (memory_weight / total_w))
+                × (after_free_bw  ^ (bandwidth_weight / total_w))
+```
+
+#### スコアリング設定（環境変数）
+
+| 環境変数 | デフォルト | 説明 |
+|---|---|---|
+| `SCORE_MODE` | `preference` | 配置決定に使用する手法（`preference` / `balance` / `combined` / `penalty` / `geometric`） |
+| `SCORE_WEIGHT_PREFERENCE` | `1.0` | `combined` 時の Preference 重み |
+| `SCORE_WEIGHT_BALANCE` | `1.0` | `combined` 時の Balance 重み |
+| `PENALTY_ALPHA` | `0.5` | `penalty` 時の均衡ペナルティ率（`0.0`〜`1.0`） |
+| `SAFE_CAPACITY_LIMIT` | `80.0` | 配置時の実効安全上限（%） |
 
 ---
 
