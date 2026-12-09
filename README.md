@@ -91,9 +91,9 @@ effective_free_ratio = max(0.0, (80.0 - usage_percent) / 80.0)
 ### Manager
 
 Manager は関数の登録要求（`/Manager/register`）を受け取ると、各ノードの Spy から収集したメトリクスを基にノードの評価を行います。
-評価および最適な配置アルゴリズム模索のため、以下の5つの計算手法が実装されており、環境変数 `SCORE_MODE`（デフォルト: `preference`）で配置決定に用いる手法を切り替えられます（ログには全手法のスコアが出力されます）。
+評価および最適な配置アルゴリズム検証のため、以下の4つの計算手法が実装されており、環境変数 `SCORE_MODE`（デフォルト: `preference`）で配置決定に用いる手法を切り替えられます（ログには全4手法のスコアが出力されます）。
 
-#### 手法1: リソース優先度・配置後実効残余割合重視スコア（`score` / preference_score）
+#### 手法1: Preference スコア（`preference_score` / `SCORE_MODE=preference`）
 Kubernetes の `NodeResourcesFit`（`LeastAllocated`）の思想と 80% 安全上限モデルに基づき、現在の使用量に新規関数の要求リソース量（$\Delta$）を加算した **配置後の予測使用率割合（$f_r$）** から実効残余割合（0〜100点）を算出し、CPU・メモリ・帯域の優先度重み（`high`: 3、`medium`: 2、`low`: 1）で加重平均する。
 配置後にいずれかのリソースが 80% 安全上限を超える場合（実効空き容量不足）は配置不可（`0` 点）となります。
 
@@ -109,47 +109,26 @@ f_bw  = (capacity_bps - free_bw + req_bw) / capacity_bps
 
 # 配置後の実効残余割合 (80%上限を基準とした 0〜100点)
 after_free_r = max(0, (0.8 - f_r) / 0.8 × 100)
-score = (after_free_cpu × cpu_weight + after_free_mem × memory_weight + after_free_bw × bandwidth_weight) / (cpu_weight + memory_weight + bandwidth_weight)
+preference_score = (after_free_cpu × cpu_weight + after_free_mem × memory_weight + after_free_bw × bandwidth_weight) / (cpu_weight + memory_weight + bandwidth_weight)
 ```
 
-#### 手法2: リソース均等化スコア（`balance_score` / BalancedResourceAllocation）
-Kubernetes の `NodeResourcesBalancedAllocation` の思想に基づき、各ノードの**絶対的な空きコア数・空きメモリ量・空き帯域量**と、新規関数の `preference`（要求の高さ）から割り当てられる**絶対要求リソース量（$\Delta$）**を用いて、配置後の3リソース使用率比率が均等になるノードに高いスコアを与える計算式（最大100点）。
+#### 手法2: Hybrid スコア（`hybrid_score` / `SCORE_MODE=hybrid`）
+上記 `preference_score` と、Kubernetes の `NodeResourcesBalancedAllocation` に基づくノード内3リソース均等化評価（`balance = max(0, 100 - diff × 100)`）を **1つのスコアリング関数内で重み付け統合** する。重みは環境変数 `SCORE_WEIGHT_PREFERENCE` および `SCORE_WEIGHT_BALANCE`（初期値 1:1）で調整可能（`SCORE_MODE=combined` も後方互換エイリアスとして利用可能）。
 
 ```text
-# 想定要求リソース量 (Preferenceによる絶対値設定):
-# CPU: high 1.0コア, medium 0.5コア, low 0.2コア
-# メモリ: high 1GiB, medium 512MiB, low 256MiB
-# 帯域: high 100Mbps, medium 50Mbps, low 20Mbps
-
-# 80%安全上限チェック:
-# 配置後の使用率が80%を超える場合 (実効空き容量 < 要求量) は性能低下領域に入るため 0 点
-if eff_free_cores < req_cores or eff_free_mem < req_mem or eff_free_bw < req_bw:
-    return 0
-
-# 配置後の予測使用率割合 (0.0〜1.0)
-f_cpu = (total_cores - free_cores + req_cores) / total_cores
-f_mem = (total_mem - free_mem + req_mem) / total_mem
-f_bw  = (capacity_bps - free_bw + req_bw) / capacity_bps
-
 diff = (|f_cpu - f_mem| + |f_mem - f_bw| + |f_bw - f_cpu|) / 3
-balance_score = max(0, 100 - diff × 100)
+bal  = max(0, 100 - diff × 100)
+hybrid_score = (weight_preference × pref + weight_balance × bal) / (weight_preference + weight_balance)
 ```
 
-#### 手法3: 複合スコア（`combined_score`）
-上記2つのスコア（`score` と `balance_score`）に重み付け（初期値 1:1）を行い、両者を統合したスコアを算出する。重みは環境変数 `SCORE_WEIGHT_PREFERENCE` および `SCORE_WEIGHT_BALANCE` で調整可能。
+#### 手法3: 均衡ペナルティ乗算スコア（`penalty_score` / `SCORE_MODE=penalty`）
+配置後残余割合の加重平均（`pref`）を主スコアとし、配置後のノード内リソース偏差 `diff`（0.0〜1.0）に応じたペナルティ係数を乗算する単一統合モデル。ペナルティ率 `alpha`（0.0〜1.0）は環境変数 `PENALTY_ALPHA`（デフォルト: `0.5`）または関数引数 `penalty_alpha` で変更可能。
 
 ```text
-combined_score = (weight_preference × score + weight_balance × balance_score) / (weight_preference + weight_balance)
+penalty_score = max(0, pref × (1.0 - alpha × diff))
 ```
 
-#### 手法4: 均衡ペナルティ乗算スコア（`penalty_score`）
-配置後残余割合の加重平均（`score`）を主スコアとし、配置後のノード内リソース偏差 `diff`（0.0〜1.0）に応じたペナルティ係数を乗算する単一統合モデル。ペナルティ率 `alpha`（0.0〜1.0）は環境変数 `PENALTY_ALPHA`（デフォルト: `0.5`）または関数引数 `penalty_alpha` で変更可能。
-
-```text
-penalty_score = max(0, score × (1.0 - alpha × diff))
-```
-
-#### 手法5: 加重幾何平均スコア（`geometric_score`）
+#### 手法4: 加重幾何平均スコア（`geometric_score` / `SCORE_MODE=geometric`）
 CPU・メモリ・帯域の非代替性（AND条件・比例公平性モデル）に基づき、配置後の実効残余割合（`after_free_r`）を算術平均ではなく**加重幾何平均**で統合する単一スコア。いずれか1つのリソース残余が 0 に近づくとスコア全体が急激に低下するため、追加パラメータなしで特定リソースの立ち枯れを自然に回避できる。
 
 ```text
@@ -163,9 +142,9 @@ geometric_score = (after_free_cpu ^ (cpu_weight / total_w))
 
 | 環境変数 | デフォルト | 説明 |
 |---|---|---|
-| `SCORE_MODE` | `preference` | 配置決定に使用する手法（`preference` / `balance` / `combined` / `penalty` / `geometric`） |
-| `SCORE_WEIGHT_PREFERENCE` | `1.0` | `combined` 時の Preference 重み |
-| `SCORE_WEIGHT_BALANCE` | `1.0` | `combined` 時の Balance 重み |
+| `SCORE_MODE` | `preference` | 配置決定に使用する手法（`preference` / `hybrid` / `penalty` / `geometric`） |
+| `SCORE_WEIGHT_PREFERENCE` | `1.0` | `hybrid` 時の Preference 重み |
+| `SCORE_WEIGHT_BALANCE` | `1.0` | `hybrid` 時の Balance 重み |
 | `PENALTY_ALPHA` | `0.5` | `penalty` 時の均衡ペナルティ率（`0.0`〜`1.0`） |
 | `SAFE_CAPACITY_LIMIT` | `80.0` | 配置時の実効安全上限（%） |
 

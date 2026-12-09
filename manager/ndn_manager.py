@@ -348,14 +348,42 @@ PREFERENCE_DEMAND = {
 }
 
 
-def select_node(resources, preference, demand=None, weight_preference=DEFAULT_WEIGHT_PREFERENCE, weight_balance=DEFAULT_WEIGHT_BALANCE, score_mode=None, penalty_alpha=DEFAULT_PENALTY_ALPHA):
+def select_node(
+    resources,
+    preference,
+    demand=None,
+    weight_preference=DEFAULT_WEIGHT_PREFERENCE,
+    weight_balance=DEFAULT_WEIGHT_BALANCE,
+    score_mode=None,
+    penalty_alpha=DEFAULT_PENALTY_ALPHA,
+):
+    """収集した各ノードのリソース情報から、指定モードのスコアリング関数で最適ノードを選定する。
+
+    利用可能なスコアリングモード (score_mode / 環境変数 SCORE_MODE):
+      - 'preference': 関数優先度重み + 配置後実効残余割合の加重平均
+      - 'hybrid'    : Preference とノード内均等化(Balance)を 1 関数内で重み付け統合 ('combined' も互換許容)
+      - 'penalty'   : Preference に配置後リソース偏差ペナルティ (1 - alpha * diff) を乗算
+      - 'geometric' : 配置後実効残余割合の加重幾何平均 (比例公平性モデル)
+    """
     weights = {'high': 3, 'medium': 2, 'low': 1}
     cpu_weight = weights[preference['cpu']]
     memory_weight = weights[preference['memory']]
     bandwidth_weight = weights[preference['bandwidth']]
+    total_pref_weight = cpu_weight + memory_weight + bandwidth_weight
+    limit_ratio = SAFE_CAPACITY_LIMIT / 100.0
+    alpha = max(0.0, min(1.0, float(penalty_alpha)))
 
-    def _extract_metrics_and_check_capacity(node):
-        """ノードの総量・空き量・配置後予測使用率を算出し、80%安全上限チェックを行う"""
+    if demand and isinstance(demand, dict):
+        req_cores = float(demand.get('cpu', PREFERENCE_DEMAND['cpu'][preference['cpu']]))
+        req_mem = float(demand.get('memory', PREFERENCE_DEMAND['memory'][preference['memory']]))
+        req_bw = float(demand.get('bandwidth', PREFERENCE_DEMAND['bandwidth'][preference['bandwidth']]))
+    else:
+        req_cores = PREFERENCE_DEMAND['cpu'][preference['cpu']]
+        req_mem = PREFERENCE_DEMAND['memory'][preference['memory']]
+        req_bw = PREFERENCE_DEMAND['bandwidth'][preference['bandwidth']]
+
+    def _evaluate_after_placement(node):
+        """配置後の予測残余割合(0〜100点)とノード内偏差(diff)を算出し、80%安全上限チェックを行う。"""
         cpu_obj = node.get('cpu', {})
         mem_obj = node.get('memory', {})
         bw_obj = node.get('bandwidth', {})
@@ -369,133 +397,98 @@ def select_node(resources, preference, demand=None, weight_preference=DEFAULT_WE
         free_bw = float(bw_obj.get('free_bps', node.get('free_bps', 0.0)))
         total_bw = float(bw_obj.get('capacity_bps', node.get('capacity_bps', 1_000_000_000.0))) or 1_000_000_000.0
 
-        # フォールバック処理 (絶対値オブジェクトが存在しない古いDataパケット用)
+        # 絶対値オブジェクトが存在しない古いDataパケット用のフォールバック
         if free_cores == 0.0 and 'cpu_score' in node:
-            usage = max(0.0, SAFE_CAPACITY_LIMIT - (float(node['cpu_score']) * (SAFE_CAPACITY_LIMIT / 100.0))) / 100.0
+            usage = max(0.0, SAFE_CAPACITY_LIMIT - (float(node['cpu_score']) * limit_ratio)) / 100.0
             total_cores = 4.0
             free_cores = total_cores * (1.0 - usage)
         if free_mem == 0.0 and 'mem_score' in node:
-            usage = max(0.0, SAFE_CAPACITY_LIMIT - (float(node['mem_score']) * (SAFE_CAPACITY_LIMIT / 100.0))) / 100.0
+            usage = max(0.0, SAFE_CAPACITY_LIMIT - (float(node['mem_score']) * limit_ratio)) / 100.0
             total_mem = 8.0 * 1024 * 1024 * 1024
             free_mem = total_mem * (1.0 - usage)
         if free_bw == 0.0 and 'bandwidth_score' in node:
-            usage = max(0.0, SAFE_CAPACITY_LIMIT - (float(node['bandwidth_score']) * (SAFE_CAPACITY_LIMIT / 100.0))) / 100.0
+            usage = max(0.0, SAFE_CAPACITY_LIMIT - (float(node['bandwidth_score']) * limit_ratio)) / 100.0
             total_bw = 1_000_000_000.0
             free_bw = total_bw * (1.0 - usage)
 
-        if demand and isinstance(demand, dict):
-            req_cores = float(demand.get('cpu', PREFERENCE_DEMAND['cpu'][preference['cpu']]))
-            req_mem = float(demand.get('memory', PREFERENCE_DEMAND['memory'][preference['memory']]))
-            req_bw = float(demand.get('bandwidth', PREFERENCE_DEMAND['bandwidth'][preference['bandwidth']]))
-        else:
-            req_cores = PREFERENCE_DEMAND['cpu'][preference['cpu']]
-            req_mem = PREFERENCE_DEMAND['memory'][preference['memory']]
-            req_bw = PREFERENCE_DEMAND['bandwidth'][preference['bandwidth']]
-
-        # 80%安全上限での実効空き容量チェック:
-        # 配置によって使用率が80%を超える場合 (実効空き量 < 要求量)、性能低下を招くため配置不可 (is_safe=False)
-        limit_ratio = SAFE_CAPACITY_LIMIT / 100.0
+        # 80%安全上限での実効空き容量チェック (配置後に超過するなら配置不可)
         eff_free_cores = max(0.0, total_cores * limit_ratio - (total_cores - free_cores))
         eff_free_mem = max(0.0, total_mem * limit_ratio - (total_mem - free_mem))
         eff_free_bw = max(0.0, total_bw * limit_ratio - (total_bw - free_bw))
-
-        is_safe = not (eff_free_cores < req_cores or eff_free_mem < req_mem or eff_free_bw < req_bw)
+        if eff_free_cores < req_cores or eff_free_mem < req_mem or eff_free_bw < req_bw:
+            return None
 
         # 配置後の各リソース予測使用率割合 (0.0〜1.0)
         f_cpu = min(1.0, max(0.0, (total_cores - free_cores + req_cores) / total_cores))
         f_mem = min(1.0, max(0.0, (total_mem - free_mem + req_mem) / total_mem))
         f_bw = min(1.0, max(0.0, (total_bw - free_bw + req_bw) / total_bw))
 
-        return is_safe, f_cpu, f_mem, f_bw
+        # 80%安全上限に対する配置後の実効残余割合 (0〜100点)
+        after_free_cpu = max(0.0, (limit_ratio - f_cpu) / limit_ratio * 100.0)
+        after_free_mem = max(0.0, (limit_ratio - f_mem) / limit_ratio * 100.0)
+        after_free_bw = max(0.0, (limit_ratio - f_bw) / limit_ratio * 100.0)
 
-    # 1. リソース優先度(preference)と配置後の予測実効残余割合に基づくスコア (preference_score)
-    #    Kubernetes の NodeResourcesFit (LeastAllocated) と同様、現在の使用量に新規関数の要求量を
-    #    加算した「配置後の予測使用率」を用い、80%安全上限に対する実効残余割合(0〜100点)を加重平均する。
-    #    配置後にいずれかのリソースが80%安全上限を超える場合は配置不可(0点)とする。
-    def score(node):
-        is_safe, f_cpu, f_mem, f_bw = _extract_metrics_and_check_capacity(node)
-        if not is_safe:
-            return 0.0
-        limit_ratio = SAFE_CAPACITY_LIMIT / 100.0
-        cpu_after_free = max(0.0, (limit_ratio - f_cpu) / limit_ratio * 100.0)
-        mem_after_free = max(0.0, (limit_ratio - f_mem) / limit_ratio * 100.0)
-        bw_after_free = max(0.0, (limit_ratio - f_bw) / limit_ratio * 100.0)
-        return (cpu_weight * cpu_after_free + memory_weight * mem_after_free + bandwidth_weight * bw_after_free) / (cpu_weight + memory_weight + bandwidth_weight)
-
-    # 2. BalancedResourceAllocationに基づく均等化スコア:
-    #    各ノードの絶対的な空きコア数・空きメモリ量・空き帯域量を取得し、
-    #    新規関数の要求リソース量(Preferenceまたはdemandによる絶対値)を配置した後の
-    #    各リソースの使用率割合(fraction)が最も均等になるノードに高いスコアを与える。
-    #    なお、配置後の使用率が80%安全上限を超える場合は性能劣化領域に入るため0点とする。
-    def balance_score(node):
-        is_safe, f_cpu, f_mem, f_bw = _extract_metrics_and_check_capacity(node)
-        if not is_safe:
-            return 0.0
-        # 3リソース(CPU, メモリ, 帯域)のペア間差の平均 (差が小さいほど均等)
+        # ノード内 3リソース利用率のペア間差の平均 (0.0〜1.0)
         diff = (abs(f_cpu - f_mem) + abs(f_mem - f_bw) + abs(f_bw - f_cpu)) / 3.0
-        # 差が小さいほど高得点 (最大100点)
-        return max(0.0, 100.0 - diff * 100.0)
+        return after_free_cpu, after_free_mem, after_free_bw, diff
 
-    # 3. 2つのscore関数に重みづけ(初期値1対1)でこの2つのscoreを考慮した総合スコア
-    def combined_score(node):
+    # 1. Preference スコア: 関数の優先度重み + 配置後の実効残余割合の加重平均
+    def preference_score(node):
+        metrics = _evaluate_after_placement(node)
+        if metrics is None:
+            return 0.0
+        c_free, m_free, b_free, _ = metrics
+        return (cpu_weight * c_free + memory_weight * m_free + bandwidth_weight * b_free) / total_pref_weight
+
+    # 2. Hybrid スコア: Preference とノード内均等化(Balance)を 1 関数内で重み付け統合
+    def hybrid_score(node):
         total_weight = weight_preference + weight_balance
         if total_weight == 0:
             return 0.0
-        return (weight_preference * score(node) + weight_balance * balance_score(node)) / total_weight
-
-    # 4. 均衡ペナルティ乗算スコア (Penalty-Weighted Preference):
-    #    配置後残余割合の加重平均 (preference_score) を主スコアとし、
-    #    配置後のリソース偏差 diff に応じたペナルティ係数 (1 - alpha * diff) を乗算する。
-    #    ペナルティ率 alpha (0.0〜1.0) は引数 penalty_alpha または環境変数 PENALTY_ALPHA で変更可能。
-    def penalty_score(node):
-        is_safe, f_cpu, f_mem, f_bw = _extract_metrics_and_check_capacity(node)
-        if not is_safe:
+        metrics = _evaluate_after_placement(node)
+        if metrics is None:
             return 0.0
-        limit_ratio = SAFE_CAPACITY_LIMIT / 100.0
-        cpu_after_free = max(0.0, (limit_ratio - f_cpu) / limit_ratio * 100.0)
-        mem_after_free = max(0.0, (limit_ratio - f_mem) / limit_ratio * 100.0)
-        bw_after_free = max(0.0, (limit_ratio - f_bw) / limit_ratio * 100.0)
-        pref = (cpu_weight * cpu_after_free + memory_weight * mem_after_free + bandwidth_weight * bw_after_free) / (cpu_weight + memory_weight + bandwidth_weight)
-        diff = (abs(f_cpu - f_mem) + abs(f_mem - f_bw) + abs(f_bw - f_cpu)) / 3.0
-        alpha = max(0.0, min(1.0, float(penalty_alpha)))
+        c_free, m_free, b_free, diff = metrics
+        pref = (cpu_weight * c_free + memory_weight * m_free + bandwidth_weight * b_free) / total_pref_weight
+        bal = max(0.0, 100.0 - diff * 100.0)
+        return (weight_preference * pref + weight_balance * bal) / total_weight
+
+    # 3. Penalty スコア: Preference に配置後リソース偏差ペナルティ (1 - alpha * diff) を乗算
+    def penalty_score(node):
+        metrics = _evaluate_after_placement(node)
+        if metrics is None:
+            return 0.0
+        c_free, m_free, b_free, diff = metrics
+        pref = (cpu_weight * c_free + memory_weight * m_free + bandwidth_weight * b_free) / total_pref_weight
         return max(0.0, pref * (1.0 - alpha * diff))
 
-    # 5. 加重幾何平均スコア (Weighted Geometric Mean / Proportional Fairness):
-    #    CPU・メモリ・帯域の非代替性(AND条件)に基づき、算術平均ではなく加重幾何平均で評価する。
-    #    いずれかのリソース残余が 0 に近づくとスコア全体が大きく低下し、立ち枯れを自然に回避する。
+    # 4. Geometric スコア: 配置後実効残余割合の加重幾何平均 (比例公平性モデル)
     def geometric_score(node):
-        is_safe, f_cpu, f_mem, f_bw = _extract_metrics_and_check_capacity(node)
-        if not is_safe:
+        metrics = _evaluate_after_placement(node)
+        if metrics is None or total_pref_weight <= 0:
             return 0.0
-        limit_ratio = SAFE_CAPACITY_LIMIT / 100.0
-        cpu_after_free = max(0.0, (limit_ratio - f_cpu) / limit_ratio * 100.0)
-        mem_after_free = max(0.0, (limit_ratio - f_mem) / limit_ratio * 100.0)
-        bw_after_free = max(0.0, (limit_ratio - f_bw) / limit_ratio * 100.0)
-        total_w = cpu_weight + memory_weight + bandwidth_weight
-        if total_w <= 0:
-            return 0.0
+        c_free, m_free, b_free, _ = metrics
         return (
-            (cpu_after_free ** (cpu_weight / total_w))
-            * (mem_after_free ** (memory_weight / total_w))
-            * (bw_after_free ** (bandwidth_weight / total_w))
+            (c_free ** (cpu_weight / total_pref_weight))
+            * (m_free ** (memory_weight / total_pref_weight))
+            * (b_free ** (bandwidth_weight / total_pref_weight))
         )
 
-    # ノード選択: score_mode ('preference' / 'balance' / 'combined' / 'penalty' / 'geometric') に応じて切り替え
     mode = (score_mode or SCORE_MODE).lower()
     key_fn = {
-        'preference': score,
-        'balance': balance_score,
-        'combined': combined_score,
+        'preference': preference_score,
+        'hybrid': hybrid_score,
+        'combined': hybrid_score,  # 後方互換エイリアス
         'penalty': penalty_score,
         'geometric': geometric_score,
-    }.get(mode, score)
+    }.get(mode, preference_score)
+
     selected = max(resources, key=key_fn, default=None)
     if selected is not None:
         LOG.info(
-            'Selected node [%s]: %s (pref: %.2f, bal: %.2f, comb: %.2f, pen(a=%.2f): %.2f, geom: %.2f, preference: %s, demand: %s)',
-            mode, selected['node_name'], score(selected), balance_score(selected),
-            combined_score(selected), float(penalty_alpha), penalty_score(selected),
-            geometric_score(selected), preference, demand,
+            'Selected node [%s]: %s (pref: %.2f, hybrid: %.2f, penalty(a=%.2f): %.2f, geom: %.2f, preference: %s, demand: %s)',
+            mode, selected['node_name'], preference_score(selected), hybrid_score(selected),
+            alpha, penalty_score(selected), geometric_score(selected), preference, demand,
         )
     return selected
 
